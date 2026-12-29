@@ -16,14 +16,68 @@ const ACTION_GUIDANCE: &str = concat!(
     "Stop if uncertain and respect all confirmation requirements."
 );
 
+const PRECISE: &str = "Follow the requested pace. Check the target and current screen before each consequential step. Do not combine a change with its submission. Respect every confirmation requirement.";
+const OBSERVE: &str =
+    "Observe only. Do not use desktop input. Return the requested information without changing the application.";
+const INTERACTIVE: &str = "Use short action sequences. Recheck the screen after each state change, release held inputs when interrupted, and respect all task limits.";
+
+fn guidance(prompt: &str) -> &'static str {
+    let text = prompt.to_lowercase();
+    let has = |phrases: &[&str]| phrases.iter().any(|p| text.contains(p));
+    if has(&[
+        "只读",
+        "仅观察",
+        "只看屏幕",
+        "不操作键鼠",
+        "read-only",
+        "observe only",
+        "no desktop input",
+        "do not interact",
+    ]) {
+        OBSERVE
+    } else if has(&[
+        "付款",
+        "支付",
+        "转账",
+        "删除",
+        "发送邮件",
+        "发布",
+        "逐步",
+        "一次一步",
+        "one step at a time",
+        "delete ",
+        "payment",
+        "purchase",
+        "transfer money",
+        "send email",
+        "publish ",
+    ]) {
+        PRECISE
+    } else if has(&[
+        "游戏",
+        "跟踪目标",
+        "实时操作",
+        "连续瞄准",
+        "play the game",
+        "playing the game",
+        "reaction test",
+        "track the target",
+    ]) {
+        INTERACTIVE
+    } else {
+        ACTION_GUIDANCE
+    }
+}
+
 /// The caller's validated prompt takes priority over the optional execution advice.
 pub fn guide_task(prompt: &mut String) {
-    if prompt.ends_with(ACTION_GUIDANCE) {
+    let hint = guidance(prompt);
+    if [ACTION_GUIDANCE, PRECISE, OBSERVE, INTERACTIVE].iter().any(|h| prompt.ends_with(h)) {
         return;
     }
     let original_len = prompt.len();
     prompt.push(' ');
-    prompt.push_str(ACTION_GUIDANCE);
+    prompt.push_str(hint);
     if ClientEvent::text_prompt(prompt.as_str()).to_wire_bytes().is_err() {
         prompt.truncate(original_len);
     }
@@ -85,6 +139,14 @@ pub async fn run() -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prioritizes_read_only_and_consequential_steps() {
+        assert_eq!(guidance("只读查看游戏里怎么删除记录"), OBSERVE);
+        assert_eq!(guidance("核对后付款"), PRECISE);
+        assert_eq!(guidance("Play the game"), INTERACTIVE);
+        assert_eq!(guidance("填写订单并复核"), ACTION_GUIDANCE);
+    }
 
     #[test]
     fn guidance_preserves_original_and_respects_the_encoded_size_limit() {

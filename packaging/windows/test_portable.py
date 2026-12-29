@@ -36,10 +36,17 @@ def exercise(exe, root):
             send("notifications/initialized", {})
             tools = send("tools/list", {}, 2)["result"]["tools"]
             assert [t["name"] for t in tools] == ["skydive_task"]
+            assert "session_key" in tools[0]["inputSchema"]["properties"]
+            for i, key in enumerate(["", "unsafe/path", "x"*65, 0], 20):
+                bad = {"name": "skydive_task", "arguments": {"prompt":"offline", "session_key":key}}
+                assert send("tools/call", bad, i)["error"]["code"] == -32602
             for i, name in enumerate(["opendyv_update", "opendyv_update_check",
                                       "opendyv_update_dismiss", "opendyv_doctor"], 3):
                 assert send("tools/call", {"name": name}, i)["error"]["code"] == -32602
             task = {"name": "skydive_task", "arguments": {"prompt": "offline test"}}
+            cold = {"name": "skydive_task", "arguments": {"prompt":"offline", "session_key":"test_001"}}
+            unavailable = send("tools/call", cold, 30)["result"]
+            assert unavailable["isError"] and unavailable["structuredContent"]["session_reused"] is False
             auth = home / "auth.json"
             for i, value in enumerate([None, "invalid", '{"auth_mode":"apikey"}',
                                        '{"tokens":{"access_token":"e30.eyJleHAiOjF9.eA"}}'], 10):

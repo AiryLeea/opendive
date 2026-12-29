@@ -8,6 +8,8 @@ pub mod input;
 pub mod lens;
 mod linux_evdev;
 pub mod linux_probe;
+#[cfg(all(windows, feature = "hardware-h264"))]
+mod mf_encoder;
 pub mod overlay;
 #[cfg(target_os = "linux")]
 mod perfuncted;

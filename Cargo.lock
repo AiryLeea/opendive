@@ -3396,6 +3396,7 @@ dependencies = [
  "arc-swap",
  "ashpd",
  "bytes",
+ "cc",
  "cpal",
  "dbus",
  "enigo",

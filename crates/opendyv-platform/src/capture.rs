@@ -297,6 +297,8 @@ pub struct H264ScreenCapturer {
     display: DisplayInfo,
     coordinate_space: DisplayCoordinateSpace,
     encoder: Encoder,
+    #[cfg(all(windows, feature = "hardware-h264"))]
+    hardware: Option<crate::mf_encoder::Hardware>,
     yuv_buf: YUVBuffer,
     max_width: u32,
     source_width: u32,
@@ -414,6 +416,8 @@ impl H264ScreenCapturer {
             display: opened.display,
             coordinate_space: opened.coordinate_space,
             encoder,
+            #[cfg(all(windows, feature = "hardware-h264"))]
+            hardware: None,
             yuv_buf,
             max_width,
             source_width: src_w,
@@ -757,6 +761,26 @@ impl H264ScreenCapturer {
         self.capture_and_encode_cancellable(None)
     }
 
+    /// Sample only the already masked picture. No pixels leave the capture thread.
+    pub fn activity_signature(&self) -> u64 {
+        use openh264::formats::YUVSource;
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for row in self.yuv_buf.y().chunks(self.target_width).step_by(6) {
+            hasher.write(row);
+        }
+        hasher.finish()
+    }
+
+    #[cfg(all(windows, feature = "hardware-h264"))]
+    pub fn try_hardware(&mut self) -> Result<(), i32> {
+        let (w, h) = (self.target_width, self.target_height);
+        self.hardware =
+            Some(crate::mf_encoder::Hardware::open(w, h, self.fps, target_bitrate_bps(w as u32, h as u32, self.fps))?);
+        self.request_keyframe();
+        Ok(())
+    }
+
     pub fn request_keyframe(&mut self) {
         self.encoder.force_intra_frame();
         self.frames_since_reinit = 0;
@@ -861,6 +885,10 @@ impl H264ScreenCapturer {
                 src_h,
             );
             self.encoder = build_encoder(new_target_w as u32, new_target_h as u32, self.fps, self.keyframe_interval)?;
+            #[cfg(all(windows, feature = "hardware-h264"))]
+            {
+                self.hardware = None;
+            }
             self.yuv_buf = YUVBuffer::new(new_target_w, new_target_h);
             self.target_width = new_target_w;
             self.target_height = new_target_h;
@@ -1007,17 +1035,32 @@ impl H264ScreenCapturer {
             self.encoder.force_intra_frame();
         }
 
-        let bitstream = self.encoder.encode(&self.yuv_buf).map_err(|e| PlatformError::Encode(e.to_string()))?;
-        let frame_type = bitstream.frame_type();
-        let bytes = bitstream.to_vec();
-        if bytes.is_empty() || matches!(frame_type, FrameType::Invalid | FrameType::Skip) {
-            return Err(PlatformError::Encode(format!(
-                "OpenH264 produced no decodable frame (type={frame_type:?}, bytes={})",
-                bytes.len()
-            )));
-        }
-
-        let is_keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
+        #[cfg(all(windows, feature = "hardware-h264"))]
+        let encoded = self
+            .hardware
+            .as_mut()
+            .and_then(|hw| hw.encode(&self.yuv_buf, self.frames_since_reinit.is_multiple_of(self.keyframe_interval)));
+        #[cfg(not(all(windows, feature = "hardware-h264")))]
+        let encoded: Option<(Vec<u8>, bool)> = None;
+        let (bytes, is_keyframe) = if let Some(encoded) = encoded {
+            encoded
+        } else {
+            #[cfg(all(windows, feature = "hardware-h264"))]
+            if self.hardware.take().is_some() {
+                tracing::warn!("Hardware encoder did not return a compatible picture. Switching to OpenH264.");
+                self.request_keyframe();
+            }
+            let bitstream = self.encoder.encode(&self.yuv_buf).map_err(|e| PlatformError::Encode(e.to_string()))?;
+            let frame_type = bitstream.frame_type();
+            let bytes = bitstream.to_vec();
+            if bytes.is_empty() || matches!(frame_type, FrameType::Invalid | FrameType::Skip) {
+                return Err(PlatformError::Encode(format!(
+                    "OpenH264 produced no decodable frame (type={frame_type:?}, bytes={})",
+                    bytes.len()
+                )));
+            }
+            (bytes, matches!(frame_type, FrameType::IDR | FrameType::I))
+        };
         if let Some((revision, updated_at, paint_ms)) = composited_revision {
             self.composited_revision = revision;
             let revision_to_encode_ms = updated_at.map(|at| at.elapsed().as_millis() as u64);

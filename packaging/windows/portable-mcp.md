@@ -1,6 +1,7 @@
 # Windows portable Skydive MCP
 
 Build the fork from the repository root with the Windows Rust toolchain.
+The hardware encoder adapter requires a C++17 compiler and Windows Media Foundation headers.
 GNU builds also need MinGW-w64 with static C++ and winpthread archives. The ordinary build retains
 the upstream CLI. The portable build accepts only `opendyv.exe mcp`.
 
@@ -22,13 +23,47 @@ for service compatibility but opens neither the microphone nor the speakers.
 Set `timeout_secs` on calls that need a deadline. Cancelling a task stops the
 session. A timeout or disconnection does not confirm the task succeeded.
 
-The portable build keeps Medium reasoning and a 4 FPS capture target. Local
-dev and dist builds both optimize the screen processing crate at level 3.
-For each task the server appends a short hint to group independent reversible
-actions, enter whole strings, check new screens and verify values before
-submission. The hint is omitted if it would exceed the encoded event size
-limit. The caller's prompt, privacy restrictions and confirmation gates
-remain in effect. The service determines how many commands arrive per batch.
+### Related tasks
+
+For a multi-call workflow give each related call the same optional `session_key`.
+Use an opaque identifier of 1–64 ASCII letters, digits, underscores or hyphens,
+unique to that workflow. Calls without a key are independent. The key is local,
+does not go in the prompt and is never saved to disk.
+
+```json
+{"session_key":"review_42","prompt":"Read the total on this invoice.","timeout_secs":30}
+```
+
+The server can hold one WebRTC session for 15 seconds after a clean result.
+This retains remote context and may consume allowance while connected.
+No audio devices, screen capturer or input executor stay active between calls.
+The next call still checks sign-in, destination, display and privacy settings.
+A changed key or scope, timeout, denial, late command or broken connection
+prevents reuse. The optional `session_reused` result indicates whether the
+call obtained the previous transport. Always give enough information to
+proceed after a cold start. Commands received before the matching input
+acknowledgement on a resumed session stop that session without replay.
+
+### Performance
+
+Reasoning stays at Medium. Local dev and dist builds optimize the screen
+processing crate at level 3. The capture loop samples the masked picture
+and targets 8 FPS during change, 4 FPS after half a second of quiet and
+2 FPS after two seconds. Completed actions can wake the capture worker early.
+Actual throughput depends on local processing and transport capacity.
+
+The Windows build tries a hardware H.264 Media Foundation transform on the
+capture thread. Frames must match the input timestamp and fit the negotiated
+Annex B Constrained Baseline stream. On activation failure, delayed output
+or incompatible keyframes, the session uses OpenH264. No external codec
+installation or FFmpeg process is needed.
+
+The server selects a short execution hint from the prompt. Ordinary forms
+favor grouped reversible edits, observation tasks avoid input, interactive
+tasks use short sequences, and consequential actions call for extra review.
+Hints are suggestions to the model. The service decides batch sizes. The hint
+is omitted if it would exceed the encoded event limit. Keep using privacy
+restrictions and confirmation gates for enforcement.
 
 Some sessions return a text annotation without sending `task.finish`.
 After a successful text annotation, five quiet seconds return the reply

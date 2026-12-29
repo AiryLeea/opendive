@@ -1,6 +1,8 @@
 mod audio_summary;
+mod cadence;
 pub(crate) mod ghost_control;
 mod ghost_home;
+pub(crate) mod reuse;
 mod shutdown;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -85,6 +87,7 @@ impl Clone for GhostOptions {
 
 #[derive(Clone)]
 pub struct RunOptions {
+    pub(crate) reuse: Option<reuse::Lease>,
     pub record_procedure: bool,
     pub save_as_procedure: Option<std::path::PathBuf>,
     pub ghost: Option<GhostOptions>,
@@ -410,6 +413,9 @@ impl fmt::Debug for TokenRedactor {
 
 #[derive(Default)]
 struct EventLoopConfig {
+    reuse: Option<reuse::Lease>,
+    resumed: Option<(reuse::Boundary, Option<u64>)>,
+    capture_wake: Option<std::sync::mpsc::SyncSender<()>>,
     observe: Option<Observer>,
     confirm: Option<ConfirmHandler>,
     quiet_stdout: bool,
@@ -565,6 +571,12 @@ impl EventLoopConfig {
 
     async fn next_event(&self, session: &mut impl SessionTransport) -> Option<ServerEvent> {
         let event = session.next_event().await?;
+        if self.resumed.as_ref().is_some_and(|(gate, _)| !gate.check(&event)) {
+            return Some(ServerEvent::Error {
+                code: Some("unconfirmed_continuation".into()),
+                message: Some("No matching acceptance for new task. Stopped before input.".into()),
+            });
+        }
         match &event {
             ServerEvent::ComputerLabelUpdated { title, .. } => {
                 self.emit(SessionEvent::Status(title.clone().unwrap_or_default()));
@@ -598,6 +610,12 @@ impl EventLoopConfig {
     }
 
     fn command_result(&self, seq: u64, kind: &CommandKind, result: &CommandExecutionResult) {
+        if let Some(tx) = &self.capture_wake
+            && result.ok
+            && !matches!(kind, CommandKind::Wait | CommandKind::Sleep)
+        {
+            let _ = tx.try_send(());
+        }
         if self.observe.is_some() {
             self.emit(SessionEvent::CommandResult {
                 seq,
@@ -831,6 +849,9 @@ impl CommandRunner for DesktopCommandExecutor {
 }
 
 trait ScreenCapturer {
+    fn interval(&self, default: Duration) -> Duration {
+        default
+    }
     fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError>;
     fn stop(&mut self);
 }
@@ -838,6 +859,8 @@ trait ScreenCapturer {
 struct SessionCapture {
     video: H264ScreenCapturer,
     display: DisplayInfo,
+    cadence: cadence::Cadence,
+    period: Option<Duration>,
 }
 
 impl SessionCapture {
@@ -879,7 +902,11 @@ impl SessionCapture {
         lens: Option<(SessionLens, Option<LensSource>, Arc<LensSlot>)>,
         cancel: &AtomicBool,
     ) -> Result<Self, PlatformError> {
-        let mut capture = Self { video, display };
+        let mut capture = Self { video, display, cadence: Default::default(), period: None };
+        #[cfg(all(windows, feature = "portable-mcp"))]
+        if let Err(code) = capture.video.try_hardware() {
+            debug!(code, "Hardware H.264 unavailable, using OpenH264");
+        }
         capture.video.set_privacy(Arc::clone(&privacy));
         let (overlay, desktop) = overlay;
         capture.video.set_annotations(overlay);
@@ -910,6 +937,7 @@ impl SessionCapture {
             );
         }
         capture.video.request_keyframe();
+        capture.cadence = Default::default();
         Ok(capture)
     }
 
@@ -922,9 +950,17 @@ impl SessionCapture {
 }
 
 impl ScreenCapturer for SessionCapture {
+    fn interval(&self, default: Duration) -> Duration {
+        self.period.unwrap_or(default)
+    }
     fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
-        let frame = self.video.capture_and_encode_cancellable(Some(cancel))?;
+        let mut frame = self.video.capture_and_encode_cancellable(Some(cancel))?;
         Self::check_display(&self.display, self.video.display())?;
+        if cfg!(feature = "portable-mcp") {
+            let (period, duration) = self.cadence.sample(self.video.activity_signature(), frame.captured_at);
+            self.period = Some(period);
+            frame.duration = duration;
+        }
         Ok(frame)
     }
 
@@ -937,7 +973,7 @@ type CaptureJoin = Arc<Mutex<Option<JoinHandle<Result<()>>>>>;
 
 struct CaptureHandle {
     cancel: Arc<AtomicBool>,
-    wake: std::sync::mpsc::Sender<()>,
+    wake: std::sync::mpsc::SyncSender<()>,
     finished: watch::Receiver<()>,
     join: CaptureJoin,
 }
@@ -950,7 +986,7 @@ impl CaptureHandle {
     ) -> Result<(Self, oneshot::Receiver<()>)> {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
-        let (wake, wake_rx) = std::sync::mpsc::channel();
+        let (wake, wake_rx) = std::sync::mpsc::sync_channel(1);
         let (ready_tx, ready) = oneshot::channel();
         let (lifetime, finished) = watch::channel(());
         let handle = thread::Builder::new()
@@ -992,8 +1028,16 @@ impl CaptureHandle {
                                 break;
                             }
                         }
-                        if wake_rx.recv_timeout(interval.saturating_sub(tick.elapsed())).is_ok() {
-                            break;
+                        let delay = capture.interval(interval);
+                        if wake_rx.recv_timeout(delay.saturating_sub(tick.elapsed())).is_ok() {
+                            if flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            // Coalesce rapid commands. Preserve the 8 FPS ceiling.
+                            let remaining = interval.saturating_sub(tick.elapsed());
+                            if !remaining.is_zero() {
+                                thread::sleep(remaining);
+                            }
                         }
                     }
                 }
@@ -1011,7 +1055,7 @@ impl CaptureHandle {
 
     fn signal_stop(&self) {
         self.cancel.store(true, Ordering::Release);
-        let _ = self.wake.send(());
+        let _ = self.wake.try_send(());
     }
 
     fn join(thread: &CaptureJoin) -> Result<()> {
@@ -5265,7 +5309,11 @@ where
     } else {
         None
     };
-    if let Err(err) = session.close().await {
+    // A leased transport is closed or parked by run_on_desktop after all
+    // capture, input and audio workers have been joined.
+    if config.reuse.is_none()
+        && let Err(err) = session.close().await
+    {
         warn!("Failed to close session during teardown: {err}");
         config.emit(SessionEvent::Error("Could not close the session cleanly".into()));
     }
@@ -5288,6 +5336,9 @@ where
     }
     // Drain disconnect diagnostics AFTER `session.close()` so WebRTC driver-staged errors and
     // session.closed events flushed during close are still surfaced and propagated.
+    if config.reuse.is_some() {
+        return capture_error;
+    }
     drain_teardown_diagnostics(session, config, pending_events).or(capture_error)
 }
 
@@ -5503,7 +5554,7 @@ where
     let mut pending_control_writes = PendingControlWrites::default();
     let mut pending_stdin = VecDeque::new();
     let mut stdin_open = true;
-    let mut batch_seq_tracker = BatchSeqTracker::default();
+    let mut batch_seq_tracker = BatchSeqTracker { last_seq: config.resumed.as_ref().and_then(|(_, last)| *last) };
     let mut stream_tracker = CommandStreamTracker::default();
     let shown = |picture: PictureSize| {
         executor.set_picture_size(picture);
@@ -5621,7 +5672,13 @@ where
             if config.observe.is_none() {
                 config.print_line(format_args!("> {}", config.redactor.redact(&prompt)));
             }
-            busy.session.send_text(prompt).await?;
+            if let Some((gate, _)) = &config.resumed {
+                let request = ClientEvent::text_prompt(prompt);
+                gate.submit(&request);
+                busy.session.send_event(&request).await?;
+            } else {
+                busy.session.send_text(prompt).await?;
+            }
             config.emit(SessionEvent::Log("Prompt sent".into()));
             Ok(())
         };
@@ -6127,6 +6184,13 @@ where
     if matches!(busy.exit, Some(SessionExit::Local)) {
         busy.drain(None).await;
     }
+    let can_park = connected
+        && !closed_remotely
+        && !busy.safety_blocked
+        && busy.fatal_nack.is_none()
+        && !busy.control_writes.is_active()
+        && busy.stream.active.is_empty()
+        && busy.pending.queue.is_empty();
     busy.control_writes.clear();
     if let Some((batch_seq, reason)) = busy.fatal_nack.take()
         && !*busy.closed.borrow()
@@ -6152,6 +6216,15 @@ where
     let teardown_err =
         teardown_session(session, executor, capture, audio, stdin_rx, stdin_handle, &config, &mut pending_events).await;
     let result = exit_result.and(teardown_err.map_or(Ok(()), Err));
+    if let Some(lease) = &config.reuse
+        && can_park
+        && cancelled
+        && !closed_remotely
+        && result.is_ok()
+    {
+        let _ = lease.last_seq.set(batch_seq_tracker.last_seq);
+        lease.clean.store(true, Ordering::Release);
+    }
     if closed_remotely && result.is_ok() {
         config.end.record(ShutdownReason::RemoteClose);
     }
@@ -6537,7 +6610,7 @@ async fn run_on_desktop(
             (config, GhostPreview::default(), None, None)
         }
     };
-    let fps = opts.fps.max(1);
+    let fps = if cfg!(feature = "portable-mcp") { 8 } else { opts.fps.max(1) };
     let tracker =
         if on_desktop {
             opts.privacy.tracker()
@@ -6641,6 +6714,11 @@ async fn run_on_desktop(
     if let Some(ice_servers) = opts.ice_servers {
         peer.ice_servers = ice_servers;
     }
+    let mut lease = opts.reuse.clone();
+    if let Some(l) = &mut lease {
+        l.bind(creds, &target, bind_privacy.preferences.clone(), primary);
+    }
+    let mut resumed = None;
     let cfg = SessionConfig {
         signaling_url: target.signaling_url,
         peer,
@@ -6664,6 +6742,12 @@ async fn run_on_desktop(
         frame_tx,
         move |cancel| SessionCapture::open(config, preview, annotations, provider, lens, opts.max_width, fps, cancel),
         async |shutdown| {
+            if let Some(l) = &lease
+                && let Some((session, last)) = l.take().await
+            {
+                resumed = Some((reuse::Boundary::default(), last));
+                return Ok(Some(session));
+            }
             SkydiveSession::connect_cancellable(creds, cfg, shutdown)
                 .await
                 .map_err(|err| format_connect_error(&err, creds))
@@ -6682,6 +6766,9 @@ async fn run_on_desktop(
     };
     privacy.publish_launcher_policy();
     let mut loop_config = EventLoopConfig {
+        reuse: lease.clone(),
+        resumed,
+        capture_wake: capture.as_ref().filter(|_| cfg!(feature = "portable-mcp")).map(|c| c.wake.clone()),
         dry_run: opts.dry_run,
         send_telemetry_reports: opts.send_telemetry_reports,
         startup_timing: Some(session.startup_timing.clone()),
@@ -6816,6 +6903,9 @@ async fn run_on_desktop(
         if let Some(observe) = observe {
             observe(SessionEvent::Log(sanitize_terminal_text(&creds.redact(&line))));
         }
+    }
+    if let Some(lease) = lease {
+        lease.finish(session, result.is_ok()).await;
     }
     result
 }

@@ -77,6 +77,10 @@ fn tools(portable: bool) -> Value {
     ]});
     if portable {
         result["tools"].as_array_mut().unwrap().retain(|tool| tool["name"] == "skydive_task");
+        result["tools"][0]["inputSchema"]["properties"]["session_key"] = json!({
+            "type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$",
+            "description":"For a multi-call task, use the same unique key on its related steps to share a live session and context for up to 15 seconds between calls. Omit for independent tasks. A cold connection is always possible."
+        });
     }
     result
 }
@@ -339,6 +343,8 @@ impl Elicitation {
 
 #[derive(Default, Serialize)]
 struct Summary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_reused: Option<bool>,
     #[serde(skip)]
     progress: u64,
     outcome: &'static str,
@@ -526,6 +532,7 @@ impl Active {
         let reply_only = args.reply_idle.is_some();
         let idle_limit = args.reply_idle.or(opts.idle_finish);
         let prompts = Arc::new(Elicitation::default());
+        let resumed = opts.reuse.as_ref().map(|lease| lease.resumed.clone());
         let summary = Arc::new(Mutex::new(Summary::default()));
         let policy_slot = LauncherSlot::default();
         let observe =
@@ -533,6 +540,7 @@ impl Active {
                 let output = output.clone();
                 let summary = summary.clone();
                 let tx = tx.clone();
+                let permit = opts.reuse.as_ref().map(|l| l.permit.clone());
                 Arc::new(move |event| {
                     if idle_limit.is_some() {
                         idle.send_if_modified(|clock| {
@@ -541,6 +549,14 @@ impl Active {
                     }
                     let mut summary = summary.lock().unwrap();
                     let message = summary.event(event, &tx);
+                    if let Some(permit) = &permit {
+                        let ok = matches!(*tx.borrow(), Some("finished" | "idle"))
+                            && summary.failed_commands == 0
+                            && summary.outcome != "denied"
+                            && summary.error.is_none()
+                            && summary.close_reason.is_none();
+                        permit.store(ok, std::sync::atomic::Ordering::Release);
+                    }
                     if let (Some(token), Some(message)) = (&progress, message) {
                         summary.progress += 1;
                         output.send(json!({"jsonrpc":"2.0","method":"notifications/progress",
@@ -591,6 +607,7 @@ impl Active {
         let job = Box::pin(async move {
             let result = run.await;
             let mut summary = summary.lock().unwrap();
+            summary.session_reused = resumed.map(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
             if let Err(err) = result {
                 summary.error = Some(err.to_string());
             }
@@ -886,6 +903,7 @@ impl Upkeep {
 }
 
 struct Server {
+    sessions: crate::runner::reuse::Pool,
     portable: bool,
     options: RunOptions,
     output: Output,
@@ -995,7 +1013,21 @@ impl Server {
                         output.tool(id, data, error);
                     }
                     Some("skydive_task") => {
-                        let mut args = match TaskArgs::parse(args) {
+                        let mut request = args.clone();
+                        let mut options = self.options.clone();
+                        if self.portable
+                            && let Some(key) = request.as_object_mut().and_then(|m| m.remove("session_key"))
+                        {
+                            let Some(key) = key.as_str().filter(|s| {
+                                !s.is_empty()
+                                    && s.len() <= 64
+                                    && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                            }) else {
+                                return output.error(id, -32602, "Invalid session_key");
+                            };
+                            options.reuse = Some(self.sessions.lease(key.to_owned(), request["privacy"].clone()));
+                        }
+                        let mut args = match TaskArgs::parse(&request) {
                             Ok(args) => args,
                             Err(msg) => return output.error(id, -32602, msg),
                         };
@@ -1007,14 +1039,28 @@ impl Server {
                             return output.error(id, -32000, "Session busy");
                         }
                         let progress = params["_meta"].get("progressToken").filter(|t| t.is_string() || t.is_number());
+                        let pool = self.sessions.clone();
                         self.active = Some(Active::start(
                             id.clone(),
-                            self.options.clone(),
+                            options,
                             args,
                             progress.cloned(),
                             self.elicitation == Some(true),
                             output.clone(),
-                            runner,
+                            |opts, hooks, shutdown, output| {
+                                let independent = opts.reuse.is_none();
+                                let task = runner(opts, hooks, shutdown, output);
+                                async move {
+                                    if independent {
+                                        pool.clear().await;
+                                    }
+                                    let result = task.await;
+                                    if result.is_err() {
+                                        pool.clear().await;
+                                    }
+                                    result
+                                }
+                            },
                         ));
                     }
                     _ => output.error(id, -32602, "Unknown tool or invalid arguments"),
@@ -1058,6 +1104,7 @@ async fn serve_inner<F: Future<Output = Result<()>> + 'static>(
         output.remember(&creds);
     }
     let mut server = Server {
+        sessions: Default::default(),
         portable,
         options,
         output,
@@ -1109,6 +1156,7 @@ async fn serve_inner<F: Future<Output = Result<()>> + 'static>(
         }
     };
     wind_down(server.active.take(), server.doctor.take(), server.privacy_status.take(), server.upkeep.take()).await;
+    server.sessions.clear().await;
     drop(server);
     result?;
     write.await

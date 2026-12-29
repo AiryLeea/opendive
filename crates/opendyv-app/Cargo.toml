@@ -13,7 +13,7 @@ name = "opendyv"
 path = "src/main.rs"
 
 [features]
-portable-mcp = ["windows-sys/Win32_UI_HiDpi", "opendyv-transceiver/no-mdns"]
+portable-mcp = ["windows-sys/Win32_UI_HiDpi", "opendyv-transceiver/no-mdns", "opendyv-platform/hardware-h264"]
 
 [dependencies]
 anyhow.workspace = true

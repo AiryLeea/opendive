@@ -350,6 +350,7 @@ impl From<McpArgs> for RunOptions {
 impl SessionFlags {
     fn options(self, initial_prompt: Option<String>, no_audio: bool) -> RunOptions {
         RunOptions {
+            reuse: None,
             record_procedure: false,
             save_as_procedure: None,
             ghost: self.ghost.then(|| GhostOptions {
