@@ -8,6 +8,9 @@ description.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+no-mdns = []
+
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true

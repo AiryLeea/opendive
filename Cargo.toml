@@ -86,6 +86,11 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSS
 [profile.dev.package."*"]
 opt-level = 2
 
+# The wildcard above covers third-party dependencies only. Keep screen scaling
+# fast enough for real-time feedback in local builds as well as dist builds.
+[profile.dev.package.opendyv-platform]
+opt-level = 3
+
 [profile.release]
 lto = false
 

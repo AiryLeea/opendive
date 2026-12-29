@@ -6260,7 +6260,9 @@ async fn start_session(
         biased;
         _ = &mut shutdown => return Ok(()),
         result = credentials => result.map_err(|err| {
-            if hooks.is_some() {
+            if hooks.is_some() && cfg!(feature = "portable-mcp") {
+                anyhow!("Could not read a current ChatGPT session. Renew your login in Codex and retry.")
+            } else if hooks.is_some() {
                 anyhow!("Could not load session credentials. Check `opendyv auth status`.")
             } else {
                 anyhow!("{}", sanitize_diagnostic_text(&err.to_string()))
@@ -6645,7 +6647,9 @@ async fn run_on_desktop(
         model: target.model,
         context,
         reasoning_effort: opts.reasoning_effort,
-        enable_audio: !opts.no_audio,
+        // Skydive can reject a video-only SDP. In portable mode negotiate the track
+        // but keep both device gates closed below, including microphone capture.
+        enable_audio: !opts.no_audio || cfg!(feature = "portable-mcp"),
         enable_ink: true,
         enable_inspect: true,
         ..Default::default()

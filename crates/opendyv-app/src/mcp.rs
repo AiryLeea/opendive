@@ -29,11 +29,11 @@ const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE: usize = 8 * MAX_EVENT_BYTES;
 const MAX_MCP_PRIVACY_ITEMS: usize = 64;
 
-fn tools() -> Value {
+fn tools(portable: bool) -> Value {
     let none = json!({"type":"object","properties":{},"additionalProperties":false});
     let string_list = json!({"type":"array","items":{"type":"string"},"maxItems":MAX_MCP_PRIVACY_ITEMS});
     let enable_only = json!({"type":"boolean","const":true});
-    json!({"tools":[
+    let mut result = json!({"tools":[
         {"name":"opendyv_doctor","description":"Check local platform and sign-in readiness.",
          "inputSchema":none},
         {"name":"opendyv_privacy_status",
@@ -74,12 +74,17 @@ fn tools() -> Value {
                  "curtain":enable_only
              },"additionalProperties":false}
          },"required":["prompt"],"additionalProperties":false}}
-    ]})
+    ]});
+    if portable {
+        result["tools"].as_array_mut().unwrap().retain(|tool| tool["name"] == "skydive_task");
+    }
+    result
 }
 
 struct TaskArgs {
     prompt: String,
     deadline: Option<Instant>,
+    reply_idle: Option<Duration>,
     mcp_edits: Vec<PolicyEdit>,
 }
 
@@ -234,7 +239,7 @@ impl TaskArgs {
             None => Vec::new(),
             Some(privacy) => parse_mcp_privacy(privacy)?,
         };
-        Ok(Self { prompt: prompt.into(), deadline, mcp_edits })
+        Ok(Self { prompt: prompt.into(), deadline, reply_idle: None, mcp_edits })
     }
 }
 
@@ -368,6 +373,35 @@ enum IdleClock {
 }
 
 impl IdleClock {
+    // An ink reply is a hint, not proof of task completion. Only start the
+    // grace period after its matching command succeeds. Further desktop
+    // actions revoke the hint, while trailing ink strokes extend it.
+    fn observe_reply(&mut self, event: &SessionEvent) -> bool {
+        *self = match (*self, event) {
+            (_, SessionEvent::Action { kind: CommandKind::Wait | CommandKind::Sleep, .. }) => return false,
+            (state, SessionEvent::Action { seq, kind: CommandKind::Ink, text, .. })
+                if text.as_ref().is_some_and(|s| !s.trim().is_empty()) || matches!(state, Self::QuietSince(_)) =>
+            {
+                Self::Running(*seq)
+            }
+            (_, SessionEvent::Action { .. }) => Self::Unarmed,
+            (Self::Running(active), SessionEvent::CommandResult { seq, ok, kind: CommandKind::Ink, .. })
+                if active == *seq =>
+            {
+                if *ok {
+                    Self::QuietSince(Instant::now())
+                } else {
+                    Self::Unarmed
+                }
+            }
+            (Self::QuietSince(_), SessionEvent::Status(_) | SessionEvent::Safety { .. }) => {
+                Self::QuietSince(Instant::now())
+            }
+            _ => return false,
+        };
+        true
+    }
+
     fn observe(&mut self, event: &SessionEvent) -> bool {
         *self = match (*self, event) {
             (_, SessionEvent::Action { seq, kind, .. }) if !matches!(kind, CommandKind::Wait | CommandKind::Sleep) => {
@@ -489,27 +523,31 @@ impl Active {
     ) -> Self {
         let (tx, mut rx) = watch::channel(None);
         let (idle, mut idle_rx) = watch::channel(IdleClock::Unarmed);
-        let idle_limit = opts.idle_finish;
+        let reply_only = args.reply_idle.is_some();
+        let idle_limit = args.reply_idle.or(opts.idle_finish);
         let prompts = Arc::new(Elicitation::default());
         let summary = Arc::new(Mutex::new(Summary::default()));
         let policy_slot = LauncherSlot::default();
-        let observe = {
-            let output = output.clone();
-            let summary = summary.clone();
-            let tx = tx.clone();
-            Arc::new(move |event| {
-                if idle_limit.is_some() {
-                    idle.send_if_modified(|clock| clock.observe(&event));
-                }
-                let mut summary = summary.lock().unwrap();
-                let message = summary.event(event, &tx);
-                if let (Some(token), Some(message)) = (&progress, message) {
-                    summary.progress += 1;
-                    output.send(json!({"jsonrpc":"2.0","method":"notifications/progress",
+        let observe =
+            {
+                let output = output.clone();
+                let summary = summary.clone();
+                let tx = tx.clone();
+                Arc::new(move |event| {
+                    if idle_limit.is_some() {
+                        idle.send_if_modified(|clock| {
+                            if reply_only { clock.observe_reply(&event) } else { clock.observe(&event) }
+                        });
+                    }
+                    let mut summary = summary.lock().unwrap();
+                    let message = summary.event(event, &tx);
+                    if let (Some(token), Some(message)) = (&progress, message) {
+                        summary.progress += 1;
+                        output.send(json!({"jsonrpc":"2.0","method":"notifications/progress",
                         "params":{"progressToken":token,"progress":summary.progress,"message":message}}));
-                }
-            })
-        };
+                    }
+                })
+            };
         let hooks = SessionHooks {
             quiet_stdout: true,
             overlay: Arc::default(),
@@ -848,6 +886,7 @@ impl Upkeep {
 }
 
 struct Server {
+    portable: bool,
     options: RunOptions,
     output: Output,
     elicitation: Option<bool>,
@@ -910,8 +949,11 @@ impl Server {
             }
             "ping" => output.result(id, json!({})),
             _ if !self.initialized => output.error(id, -32002, "Server not initialized"),
-            "tools/list" => output.result(id, tools()),
+            "tools/list" => output.result(id, tools(self.portable)),
             "tools/call" => {
+                if self.portable && params["name"] != "skydive_task" {
+                    return output.error(id, -32602, "Unknown portable tool");
+                }
                 let empty = json!({});
                 let args = params.get("arguments").unwrap_or(&empty);
                 match params["name"].as_str() {
@@ -953,10 +995,14 @@ impl Server {
                         output.tool(id, data, error);
                     }
                     Some("skydive_task") => {
-                        let args = match TaskArgs::parse(args) {
+                        let mut args = match TaskArgs::parse(args) {
                             Ok(args) => args,
                             Err(msg) => return output.error(id, -32602, msg),
                         };
+                        if self.portable {
+                            args.reply_idle = Some(Duration::from_secs(5));
+                            crate::portable::guide_task(&mut args.prompt);
+                        }
                         if self.active.is_some() {
                             return output.error(id, -32000, "Session busy");
                         }
@@ -981,6 +1027,16 @@ impl Server {
 
 async fn serve<F: Future<Output = Result<()>> + 'static>(
     options: RunOptions,
+    input: impl AsyncBufRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+    runner: impl Fn(RunOptions, SessionHooks, Shutdown, Output) -> F,
+) -> Result<()> {
+    serve_inner(false, options, input, writer, runner).await
+}
+
+async fn serve_inner<F: Future<Output = Result<()>> + 'static>(
+    portable: bool,
+    options: RunOptions,
     mut input: impl AsyncBufRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     runner: impl Fn(RunOptions, SessionHooks, Shutdown, Output) -> F,
@@ -994,13 +1050,15 @@ async fn serve<F: Future<Output = Result<()>> + 'static>(
         source: AuthSource::EnvVar,
     };
     output.remember(&env);
-    if env.access_token.is_empty()
+    if !portable
+        && env.access_token.is_empty()
         && let Some(path) = opendyv_auth::codex::codex_auth_json_path()
         && let Ok(creds) = opendyv_auth::resolve_from_auth_file(&path)
     {
         output.remember(&creds);
     }
     let mut server = Server {
+        portable,
         options,
         output,
         elicitation: None,
@@ -1081,6 +1139,26 @@ async fn wind_down(active: Option<Active>, doctor: Option<Job>, privacy_status: 
 pub async fn run(opts: RunOptions) -> Result<()> {
     check::refresh_in_background();
     serve(opts, BufReader::new(tokio::io::stdin()), tokio::io::stdout(), session).await
+}
+
+pub async fn run_portable(opts: RunOptions) -> Result<()> {
+    serve_inner(
+        true,
+        opts,
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        |opts, hooks, shutdown, output| async move {
+            let credentials = async {
+                let path = opendyv_auth::codex::codex_auth_json_path()
+                    .ok_or_else(|| opendyv_auth::AuthError::NotSignedIn("Codex home unavailable".into()))?;
+                let creds = crate::portable::credentials(&path)?;
+                output.remember(&creds);
+                Ok(creds)
+            };
+            run_with_hooks(opts, credentials, Some(hooks), shutdown).await
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1466,10 +1544,19 @@ mod tests {
         timeout_secs: u64,
         script: impl Fn(SessionHooks, Shutdown) -> Fut,
     ) -> (Value, Duration) {
+        scripted_server(false, flags, timeout_secs, script).await
+    }
+
+    async fn scripted_server<Fut: Future<Output = Result<()>> + 'static>(
+        portable: bool,
+        flags: &[&str],
+        timeout_secs: u64,
+        script: impl Fn(SessionHooks, Shutdown) -> Fut,
+    ) -> (Value, Duration) {
         let (mut client, input) = duplex(4096);
         let (output, response) = duplex(4096);
         let mut lines = BufReader::new(response).lines();
-        let run = serve(options(flags), BufReader::new(input), output, |opts, hooks, shutdown, _| {
+        let run = serve_inner(portable, options(flags), BufReader::new(input), output, |opts, hooks, shutdown, _| {
             assert_eq!(opts.idle_finish, flags.get(1).map(|secs| Duration::from_secs(secs.parse().unwrap())));
             script(hooks, shutdown)
         });
@@ -1495,6 +1582,65 @@ mod tests {
         let (result, task) = timeout(Duration::from_secs(300), async { tokio::join!(run, drive) }).await.unwrap();
         result.unwrap();
         task
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn portable_returns_ink_after_quiet_without_task_finish() {
+        let (result, elapsed) = scripted_server(true, &[], 40, |hooks, mut shutdown| async move {
+            (hooks.observe)(SessionEvent::Action {
+                seq: 1,
+                kind: CommandKind::Ink,
+                non_default_click: false,
+                text: Some("bottom SKY-42".into()),
+            });
+            done(&hooks, CommandKind::Ink);
+            for _ in 0..2 {
+                quiet(&mut shutdown, 2).await;
+                act(&hooks, CommandKind::Wait);
+                done(&hooks, CommandKind::Wait);
+            }
+            shutdown.await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["structuredContent"]["outcome"], "idle");
+        assert_eq!(result["structuredContent"]["ink_text"], json!(["bottom SKY-42"]));
+        assert!((5..6).contains(&elapsed.as_secs()), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn portable_does_not_cut_off_followup_actions_or_failed_ink() {
+        let (result, _) = scripted_server(true, &[], 60, |hooks, mut shutdown| async move {
+            for (seq, ok) in [(1, false), (2, true)] {
+                (hooks.observe)(SessionEvent::Action {
+                    seq,
+                    kind: CommandKind::Ink,
+                    non_default_click: false,
+                    text: Some("working".into()),
+                });
+                quiet(&mut shutdown, 6).await;
+                (hooks.observe)(SessionEvent::CommandResult {
+                    seq,
+                    command_id: seq.to_string(),
+                    kind: CommandKind::Ink,
+                    ok,
+                    error: None,
+                    output: None,
+                });
+                if !ok {
+                    quiet(&mut shutdown, 6).await;
+                }
+            }
+            act(&hooks, CommandKind::Click);
+            done(&hooks, CommandKind::Click);
+            quiet(&mut shutdown, 8).await;
+            (hooks.observe)(SessionEvent::TaskFinished { seq: 4 });
+            shutdown.await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result["structuredContent"]["outcome"], "finished");
     }
 
     #[tokio::test(start_paused = true)]

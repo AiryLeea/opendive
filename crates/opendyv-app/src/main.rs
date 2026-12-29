@@ -2,6 +2,7 @@
 mod fork;
 mod gui;
 mod mcp;
+mod portable;
 mod preferences;
 mod privacy_args;
 mod privacy_cli;
@@ -455,8 +456,16 @@ fn exit_with_notice(err: clap::Error, top_level: bool) -> ! {
     err.exit()
 }
 
+fn main() -> Result<ExitCode> {
+    if cfg!(feature = "portable-mcp") {
+        portable::prepare()?;
+        return portable::run();
+    }
+    start()
+}
+
 #[tokio::main]
-async fn main() -> Result<ExitCode> {
+async fn start() -> Result<ExitCode> {
     let packaged = update::packaged()?;
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let top_level = args.iter().skip(1).all(|arg| arg.to_str().is_some_and(|arg| arg.starts_with('-')));

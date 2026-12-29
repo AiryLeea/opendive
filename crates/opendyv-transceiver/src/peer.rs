@@ -871,7 +871,9 @@ impl TransceiverPeer {
         let ice_servers = if config.loopback_only { vec![] } else { config.ice_servers.clone() };
         let mut settings_builder =
             SettingEngineBuilder::default().with_include_loopback_candidate(ice_servers.is_empty());
-        if config.loopback_only {
+        // QueryOnly also opens a multicast listener on UDP 5353. The portable
+        // client talks to a hosted peer and does not resolve LAN .local names.
+        if config.loopback_only || cfg!(feature = "no-mdns") {
             settings_builder = settings_builder.with_multicast_dns_mode(MulticastDnsMode::Disabled);
         }
         if config.ice_disconnected_timeout.is_some()
