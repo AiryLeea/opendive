@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 /// Feedback rate for a live task. A steady edit gets a short 8 Hz burst,
-/// an unchanged display settles at 2 Hz. Parked sessions have no capturer.
+/// an unchanged display settles at 2 Hz.
 #[derive(Default)]
 pub(super) struct Cadence {
     last: Option<(u64, Instant)>,

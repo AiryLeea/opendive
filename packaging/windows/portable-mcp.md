@@ -23,26 +23,9 @@ for service compatibility but opens neither the microphone nor the speakers.
 Set `timeout_secs` on calls that need a deadline. Cancelling a task stops the
 session. A timeout or disconnection does not confirm the task succeeded.
 
-### Related tasks
-
-For a multi-call workflow give each related call the same optional `session_key`.
-Use an opaque identifier of 1–64 ASCII letters, digits, underscores or hyphens,
-unique to that workflow. Calls without a key are independent. The key is local,
-does not go in the prompt and is never saved to disk.
-
-```json
-{"session_key":"review_42","prompt":"Read the total on this invoice.","timeout_secs":30}
-```
-
-The server can hold one WebRTC session for 15 seconds after a clean result.
-This retains remote context and may consume allowance while connected.
-No audio devices, screen capturer or input executor stay active between calls.
-The next call still checks sign-in, destination, display and privacy settings.
-A changed key or scope, timeout, denial, late command or broken connection
-prevents reuse. The optional `session_reused` result indicates whether the
-call obtained the previous transport. Always give enough information to
-proceed after a cold start. Commands received before the matching input
-acknowledgement on a resumed session stop that session without replay.
+Each call opens a new WebRTC session and closes it during task teardown.
+The local MCP process can remain running between calls without keeping a
+Skydive connection open. Include all necessary context in each request.
 
 ### Performance
 
